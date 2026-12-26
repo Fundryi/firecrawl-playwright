@@ -1,0 +1,11 @@
+{
+  "api.ts": 74,
+  "helpers/challenge.ts": 12,
+  "helpers/egress.ts": 9,
+  "helpers/fallback.spec.ts": 3,
+  "helpers/fallback.ts": 9,
+  "helpers/get_error.ts": 1,
+  "helpers/pacer.ts": 4,
+  "helpers/ssrf.spec.ts": 2,
+  "helpers/ssrf.ts": 5
+}
