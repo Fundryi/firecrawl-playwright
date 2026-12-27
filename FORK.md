@@ -35,6 +35,6 @@ Internal targets are refused before any provider is called (the upstream SSRF ch
 
 ## Upkeep
 
-- `sync-upstream` (daily) merges upstream `main` and starts the image build when it changed. A conflict fails the job and is merged by hand.
+- `sync-upstream` runs only when started by hand. It merges upstream `main` and starts the image build when it changed. A conflict, or an upstream change to `.github/workflows` (the job's token may not push those), fails the job and is merged locally.
 - `image` builds on every push to `main`, on demand, and weekly (fresh Chrome stable).
 - No credentials, hostnames or settings of any deployment belong in this repo; configuration is environment variables only.

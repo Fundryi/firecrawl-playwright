@@ -1,14 +1,6 @@
 name: sync-upstream
 
-# Keeps this fork in step with carneirofc/firecrawl-playwright: merges its main
-# every day and, when anything new arrived, starts the image build (a push made
-# with GITHUB_TOKEN does not trigger other workflows by itself). A merge conflict,
-# or an upstream change to .github/workflows (GITHUB_TOKEN may not push those),
-# fails this job; GitHub reports that by email, and the merge is done by hand.
-
 on:
-  schedule:
-    - cron: '41 2 * * *'
   workflow_dispatch:
 
 permissions:
