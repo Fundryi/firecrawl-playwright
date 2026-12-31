@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { hostSkipped, looksBlocked, providersFromEnv, tryFallback } from './fallback';
+import { hostSkipped, looksBlocked, providersFor, providersFromEnv, tryFallback } from './fallback';
 
 const big = (s: string) => s + ' x'.repeat(30000);
 
@@ -71,4 +71,41 @@ test('blocked provider content is not accepted', async () => {
   const doFetch = (async () => fakeResponse('<title>Just a moment...</title>', 200, { 'scrape.do-initial-status-code': '200' })) as typeof fetch;
   const r = await tryFallback('https://x.test/', providersFromEnv({ SCRAPEDO_TOKEN: 't' }), 1000, doFetch, () => {});
   assert.equal(r, null);
+});
+
+const byparrEnv = { BYPARR_URL: 'http://byparr:8191' };
+const byparrAnswer = (solution: object, status = 200) =>
+  (async () => new Response(JSON.stringify({ status: 'ok', solution }), { status })) as typeof fetch;
+
+test('byparr comes first and only for Cloudflare challenges', () => {
+  const env = { ...byparrEnv, SCRAPEDO_TOKEN: 't' };
+  const all = providersFromEnv(env);
+  const names = (html: string, extra = {}) =>
+    providersFor('https://shop.test/', html, all, { ...env, ...extra }).map((p) => p.name);
+  assert.deepEqual(names('<title>Just a moment...</title>'), ['byparr', 'scrapedo']);
+  assert.deepEqual(names('<title>g2.com</title><script src="https://geo.captcha-delivery.com/x.js">'), ['scrapedo']);
+  assert.deepEqual(names('<title>Just a moment...</title>', { FALLBACK_SKIP_HOSTS: 'shop.test' }), ['byparr']);
+});
+
+test('byparr pages are used, but not its error stubs, files or timeouts', async () => {
+  const run = (doFetch: typeof fetch) =>
+    tryFallback('https://shop.test/', providersFromEnv(byparrEnv), 1000, doFetch, () => {});
+  const page = big('<title>Shop</title>');
+  assert.equal((await run(byparrAnswer({ status: 200, response: page, contentType: 'text/html' })))?.content, page);
+  assert.equal(await run(byparrAnswer({ status: 200, response: '<head></head><body>error</body>' })), null);
+  assert.equal(await run(byparrAnswer({ status: 200, response: page, contentType: 'application/pdf' })), null);
+  assert.equal(await run((async () => new Response('{"detail":"Timed out"}', { status: 408 })) as typeof fetch), null);
+});
+
+test('no further provider is asked once the caller has gone', async () => {
+  const caller = new AbortController();
+  const asked: string[] = [];
+  const doFetch = (async (input: string | URL | Request) => {
+    asked.push(new URL(String(input)).hostname);
+    caller.abort();
+    throw new Error('aborted');
+  }) as typeof fetch;
+  const all = providersFromEnv({ ...byparrEnv, SCRAPEDO_TOKEN: 't' });
+  assert.equal(await tryFallback('https://shop.test/', all, 1000, doFetch, () => {}, caller.signal), null);
+  assert.deepEqual(asked, ['byparr']);
 });

@@ -1,8 +1,9 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { IncomingHttpHeaders } from 'node:http';
+import http, { IncomingHttpHeaders } from 'node:http';
 import os from 'node:os';
 import {
+  freePort,
   startFakeInternet,
   startInternalCanary,
   startService,
@@ -201,3 +202,27 @@ const waitForLoad = async (expected: {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 };
+
+test('the proxy for Byparr refuses internal addresses', async () => {
+  const canary = await startInternalCanary();
+  const proxyPort = await freePort();
+  const service = await startService({ SSRF_PROXY_PORT: String(proxyPort) });
+  try {
+    const status = await new Promise((resolve, reject) => {
+      http
+        .get(
+          { host: '127.0.0.1', port: proxyPort, path: `http://127.0.0.1:${canary.port}/` },
+          (response) => {
+            response.resume();
+            resolve(response.statusCode);
+          },
+        )
+        .on('error', reject);
+    });
+    assert.equal(status, 403);
+    assert.equal(canary.tcpConnections(), 0);
+  } finally {
+    await service.stop();
+    canary.close();
+  }
+});

@@ -20,7 +20,7 @@ import {
 } from './helpers/egress';
 import { HostPacer } from './helpers/pacer';
 import { isNavigatingError, waitOutChallenge } from './helpers/challenge';
-import { hostSkipped, looksBlocked, providersFromEnv, tryFallback } from './helpers/fallback';
+import { looksBlocked, providersFor, providersFromEnv, tryFallback } from './helpers/fallback';
 import { loggableError, loggableUrl } from './helpers/log_safe';
 import {
   InvalidScrapeRequestError,
@@ -72,7 +72,7 @@ const CHALLENGE_MAX_WAIT_MS = envInt('CHALLENGE_MAX_WAIT_MS', 20000);
 // (cookie stubs); wait up to SETTLE_MS for that follow-up navigation. 0 = off.
 const SETTLE_MS = envInt('SETTLE_MS', 1500);
 const SETTLE_SMALL_PAGE_BYTES = envInt('SETTLE_SMALL_PAGE_BYTES', 10000);
-// Optional paid unblockers, only for pages the browser could not get (helpers/fallback.ts).
+// Optional second browser and paid unblockers, only for pages the browser could not get (helpers/fallback.ts).
 const FALLBACK_PROVIDERS = providersFromEnv(process.env);
 const FALLBACK_TIMEOUT_MS = envInt('FALLBACK_TIMEOUT_MS', 90000);
 // Unset by default: Chrome then derives navigator.languages and
@@ -87,6 +87,7 @@ const DEFAULT_TIMEZONE = process.env.DEFAULT_TIMEZONE || undefined;
 // leave directly: with every exit down they fail instead.
 const egressPool = new EgressPool(parseEgressConfig(process.env));
 const EGRESS_HEALTH_INTERVAL_MS = envInt('EGRESS_HEALTH_INTERVAL_MS', 15000);
+const SSRF_PROXY_PORT = envInt('SSRF_PROXY_PORT', 0);
 
 // Pacing: minimum gap between navigations to the same host.
 const HOST_MAX_WAIT_MS = envInt('HOST_MAX_WAIT_MS', 10000);
@@ -155,10 +156,12 @@ const assertSafeTargetUrl = async (urlString: string): Promise<void> => {
   }
 };
 
-const startSSRFProxy = async (upstreamProxyUrl?: string): Promise<number> => {
+const startSSRFProxy = async (
+  upstreamProxyUrl?: string,
+  listenOn = { host: '127.0.0.1', port: 0 },
+): Promise<number> => {
   const server = new Server({
-    port: 0,
-    host: '127.0.0.1',
+    ...listenOn,
     prepareRequestFunction: ssrfPrepareRequest({
       allowLocal: ALLOW_LOCAL_WEBHOOKS,
       upstreamProxyUrl,
@@ -698,16 +701,22 @@ app.post('/scrape', async (req: Request, res: Response) => {
   try {
     const result = await scrape(request, disconnection.signal);
 
-    if (
-      FALLBACK_PROVIDERS.length > 0 &&
-      looksBlocked({ content: result.content, status: result.status }) &&
-      !hostSkipped(request.url, process.env)
-    ) {
+    const providers = looksBlocked({ content: result.content, status: result.status })
+      ? providersFor(request.url, result.content, FALLBACK_PROVIDERS, process.env)
+      : [];
+    if (providers.length > 0) {
       console.log(`🛟 Browser blocked (status ${result.status}), trying fallback providers`);
       const fb = await untilAbortedOrLate(
-        tryFallback(request.url, FALLBACK_PROVIDERS, FALLBACK_TIMEOUT_MS),
+        tryFallback(
+          request.url,
+          providers,
+          FALLBACK_TIMEOUT_MS,
+          fetch,
+          console.log,
+          disconnection.signal,
+        ),
         disconnection.signal,
-        FALLBACK_TIMEOUT_MS * FALLBACK_PROVIDERS.length + CONTENT_READ_GRACE_MS,
+        FALLBACK_TIMEOUT_MS * providers.length + CONTENT_READ_GRACE_MS,
       );
       if (fb) {
         result.content = fb.content;
@@ -758,6 +767,13 @@ app.use(
 );
 
 const start = async () => {
+  if (SSRF_PROXY_PORT > 0) {
+    if (egressPool.size > 0) {
+      throw new Error('SSRF_PROXY_PORT connects directly; unset it when egress proxies are configured');
+    }
+    await startSSRFProxy(undefined, { host: '0.0.0.0', port: SSRF_PROXY_PORT });
+    console.log(`SSRF-checked proxy for Byparr on port ${SSRF_PROXY_PORT}`);
+  }
   console.log(
     FALLBACK_PROVIDERS.length > 0
       ? `🛟 Fallback providers for blocked pages: ${FALLBACK_PROVIDERS.map((p) => p.name).join(' > ')}`

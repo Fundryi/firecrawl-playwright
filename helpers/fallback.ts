@@ -1,14 +1,18 @@
 /**
  * Last-resort fallback for pages the browser could not get past (bot walls such as
  * DataDome). Only used when our own headed browser came back blocked, and only through
- * providers whose credentials are set, in the order given. Every provider is an optional
- * paid unblocker API; with no credentials configured this module does nothing.
+ * providers that are configured, in the order given. Byparr is a second free browser and
+ * is only asked for Cloudflare challenges; the others are paid unblocker APIs. With
+ * nothing configured this module does nothing.
  *
- *   FALLBACK_PROVIDERS        comma list, default "scrapedo,brightdata"
+ *   FALLBACK_PROVIDERS        comma list, default "byparr,scrapedo,brightdata"
+ *   BYPARR_URL                enables Byparr      (POST <url>/v1); it follows redirects on
+ *                             its own, so give it SSRF_PROXY_PORT as its only way out
+ *   BYPARR_TIMEOUT_MS         default 18000: Firecrawl moves on 30 s after its request
  *   SCRAPEDO_TOKEN            enables Scrape.do   (GET api.scrape.do)
  *   BRIGHTDATA_API_KEY        enables Bright Data (POST api.brightdata.com/request)
  *   BRIGHTDATA_ZONE           Web Unlocker zone name (required with the key)
- *   FALLBACK_TIMEOUT_MS       per provider, default 90000
+ *   FALLBACK_TIMEOUT_MS       per paid provider, default 90000
  *   FALLBACK_SKIP_HOSTS       comma list of hosts never sent to a paid provider
  */
 import { isChallengeTitle } from './challenge';
@@ -59,22 +63,64 @@ type Fetcher = typeof fetch;
 export interface ProviderConfig {
   name: string;
   enabled: boolean;
-  fetchPage: (url: string, timeoutMs: number, doFetch: Fetcher) => Promise<FallbackResult | null>;
+  paid: boolean;
+  fetchPage: (
+    url: string,
+    timeoutMs: number,
+    doFetch: Fetcher,
+    cancelled?: AbortSignal,
+  ) => Promise<FallbackResult | null>;
 }
 
-const withTimeout = (ms: number) => {
+const isCloudflareChallenge = (html: string): boolean =>
+  isChallengeTitle(titleOf(html)) || /cf-challenge|challenge-platform/i.test(html);
+
+const SMALLEST_REAL_PAGE_BYTES = 200;
+const BYPARR_ANSWER_GRACE_MS = 2000;
+
+const withTimeout = (ms: number, cancelled?: AbortSignal) => {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), ms);
-  return { signal: ac.signal, done: () => clearTimeout(t) };
+  return {
+    signal: cancelled ? AbortSignal.any([ac.signal, cancelled]) : ac.signal,
+    done: () => clearTimeout(t),
+  };
 };
 
 export const providersFromEnv = (env: NodeJS.ProcessEnv): ProviderConfig[] => {
+  const byparrTimeoutMs = Number.parseInt(env.BYPARR_TIMEOUT_MS ?? '', 10) || 18000;
+  const byparr: ProviderConfig = {
+    name: 'byparr',
+    enabled: !!env.BYPARR_URL,
+    paid: false,
+    fetchPage: async (url, _timeoutMs, doFetch, cancelled) => {
+      const { signal, done } = withTimeout(byparrTimeoutMs + BYPARR_ANSWER_GRACE_MS, cancelled);
+      try {
+        const res = await doFetch(new URL('/v1', env.BYPARR_URL), {
+          method: 'POST',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cmd: 'request.get', url, maxTimeout: byparrTimeoutMs }),
+        });
+        const { solution } = (await res.json()) as {
+          solution?: { status: number; response: string; contentType?: string };
+        };
+        if (!res.ok || !solution) return null;
+        if (solution.contentType && !solution.contentType.includes('html')) return null;
+        if (solution.response.length < SMALLEST_REAL_PAGE_BYTES) return null;
+        return { content: solution.response, status: solution.status, provider: 'byparr' };
+      } finally {
+        done();
+      }
+    },
+  };
   const scrapedo: ProviderConfig = {
     name: 'scrapedo',
     enabled: !!env.SCRAPEDO_TOKEN,
-    fetchPage: async (url, timeoutMs, doFetch) => {
+    paid: true,
+    fetchPage: async (url, timeoutMs, doFetch, cancelled) => {
       const q = new URLSearchParams({ token: env.SCRAPEDO_TOKEN || '', url });
-      const { signal, done } = withTimeout(timeoutMs);
+      const { signal, done } = withTimeout(timeoutMs, cancelled);
       try {
         const res = await doFetch(`https://api.scrape.do/?${q}`, { signal });
         const status = Number(res.headers.get('scrape.do-initial-status-code')) || res.status;
@@ -87,8 +133,9 @@ export const providersFromEnv = (env: NodeJS.ProcessEnv): ProviderConfig[] => {
   const brightdata: ProviderConfig = {
     name: 'brightdata',
     enabled: !!env.BRIGHTDATA_API_KEY && !!env.BRIGHTDATA_ZONE,
-    fetchPage: async (url, timeoutMs, doFetch) => {
-      const { signal, done } = withTimeout(timeoutMs);
+    paid: true,
+    fetchPage: async (url, timeoutMs, doFetch, cancelled) => {
+      const { signal, done } = withTimeout(timeoutMs, cancelled);
       try {
         const res = await doFetch('https://api.brightdata.com/request', {
           method: 'POST',
@@ -107,8 +154,8 @@ export const providersFromEnv = (env: NodeJS.ProcessEnv): ProviderConfig[] => {
       }
     },
   };
-  const all: Record<string, ProviderConfig> = { scrapedo, brightdata };
-  const order = (env.FALLBACK_PROVIDERS || 'scrapedo,brightdata')
+  const all: Record<string, ProviderConfig> = { byparr, scrapedo, brightdata };
+  const order = (env.FALLBACK_PROVIDERS || 'byparr,scrapedo,brightdata')
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s in all);
@@ -125,6 +172,14 @@ export const hostSkipped = (url: string, env: NodeJS.ProcessEnv): boolean => {
   return skip.some((s) => host === s || host.endsWith(`.${s}`));
 };
 
+export const providersFor = (
+  url: string,
+  html: string,
+  providers: ProviderConfig[],
+  env: NodeJS.ProcessEnv,
+): ProviderConfig[] =>
+  providers.filter((p) => (p.paid ? !hostSkipped(url, env) : isCloudflareChallenge(html)));
+
 /**
  * Try the providers in order; return the first result that is not blocked, or null.
  * Never throws: a provider error just moves on to the next one.
@@ -135,10 +190,12 @@ export const tryFallback = async (
   timeoutMs: number,
   doFetch: Fetcher = fetch,
   log: (msg: string) => void = console.log,
+  cancelled?: AbortSignal,
 ): Promise<FallbackResult | null> => {
   for (const p of providers) {
+    if (cancelled?.aborted) return null;
     try {
-      const r = await p.fetchPage(url, timeoutMs, doFetch);
+      const r = await p.fetchPage(url, timeoutMs, doFetch, cancelled);
       if (r && r.status >= 200 && r.status < 300 && !looksBlocked(r)) {
         log(`🛟 Fallback ${p.name}: got the page (status ${r.status}, ${r.content.length} bytes)`);
         return r;
