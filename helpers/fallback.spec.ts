@@ -84,6 +84,7 @@ test('byparr comes first and only for Cloudflare challenges', () => {
     providersFor('https://shop.test/', html, all, { ...env, ...extra }).map((p) => p.name);
   assert.deepEqual(names('<title>Just a moment...</title>'), ['byparr', 'scrapedo']);
   assert.deepEqual(names('<title>g2.com</title><script src="https://geo.captcha-delivery.com/x.js">'), ['scrapedo']);
+  assert.deepEqual(names('<title>Sign in</title><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js">'), ['scrapedo']);
   assert.deepEqual(names('<title>Just a moment...</title>', { FALLBACK_SKIP_HOSTS: 'shop.test' }), ['byparr']);
 });
 

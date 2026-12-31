@@ -73,7 +73,7 @@ export interface ProviderConfig {
 }
 
 const isCloudflareChallenge = (html: string): boolean =>
-  isChallengeTitle(titleOf(html)) || /cf-challenge|challenge-platform/i.test(html);
+  isChallengeTitle(titleOf(html)) || html.includes('_cf_chl_opt');
 
 const SMALLEST_REAL_PAGE_BYTES = 200;
 const BYPARR_ANSWER_GRACE_MS = 2000;
